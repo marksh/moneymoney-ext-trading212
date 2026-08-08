@@ -20,7 +20,7 @@ Download the latest release `.lua` file from the [Releases page](../../releases)
 
 This extension imports your Trading 212 portfolio into MoneyMoney:
 
-- **Cash account**: Shows your available free cash balance
+- **Cash account**: Shows your available free cash balance and cash transaction history, including interest on free cash
 - **Portfolio account**: Displays all your securities/positions with current prices and values
 - **Pie accounts**: Creates separate accounts for each of your investment pies
 
@@ -41,6 +41,7 @@ Get a Trading 212 API key: https://helpcentre.trading212.com/hc/en-us/articles/1
 - `account` - for account information and cash balances
 - `portfolio` - for your open positions and holdings
 - `metadata` - for instrument details (ISINs, tickers, names)
+- `history:transactions` - for deposits, withdrawals, fees, transfers, and interest on free cash
 - `pies:read` - for pie portfolios (if you use pies)
 
 You will receive both an **API Key** and an **API Secret**.
@@ -81,7 +82,7 @@ Laden Sie die neueste Release-`.lua`-Datei von der [Releases-Seite](../../releas
 
 Diese Erweiterung importiert Ihr Trading 212 Portfolio in MoneyMoney:
 
-- **Cash-Konto**: Zeigt Ihr verfügbares freies Barguthaben
+- **Cash-Konto**: Zeigt Ihr verfügbares freies Barguthaben und die Umsatzhistorie einschließlich Guthabenzinsen
 - **Portfolio-Konto**: Zeigt alle Ihre Wertpapiere/Positionen mit aktuellen Kursen und Werten
 - **Pie-Konten**: Erstellt separate Konten für jeden Ihrer Investment-Pies
 
@@ -102,6 +103,7 @@ Erstellen Sie einen Trading 212 API-Key: https://helpcentre.trading212.com/hc/en
 - `account` - für Kontoinformationen und Barguthaben
 - `portfolio` - für Ihre offenen Positionen und Bestände
 - `metadata` - für Instrumentendetails (ISINs, Ticker, Namen)
+- `history:transactions` - für Einzahlungen, Auszahlungen, Gebühren, Umbuchungen und Guthabenzinsen
 - `pies:read` - für Pie-Portfolios (falls Sie Pies verwenden)
 
 Sie erhalten sowohl einen **API Key** als auch ein **API Secret**.

@@ -20,7 +20,7 @@
 --
 
 WebBanking{
-  version     = 0.42,
+  version     = 0.43,
   url         = "https://trading212.com/",
   services    = { "Trading 212" },
   description = "Trading 212"
@@ -28,6 +28,8 @@ WebBanking{
 
 local connection = Connection()
 local auth_header
+local api_origin = "https://live.trading212.com"
+local equity_api_prefix = api_origin .. "/api/v0/equity/"
 
 -- Helpers
 
@@ -45,24 +47,38 @@ function dump(o)
 end
 
 function IsotimeToUnixtime(dateStr)
-  -- Iso datetime like "2021-01-11T18:21:13.000+02:00"
-  -- to Unix timestamp
-  local Y, M, D, h, m, s, ms = string.match(dateStr, "(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d).(%d%d%d)")
-  local nh = tonumber(h)
-  local nm = tonumber(m)
-  if dateStr:sub(-1) ~= "Z" then
-    local sign, oh, om = string.match(dateStr, "([-+])(%d%d):(%d%d)$")
-    nh = nh + tonumber(sign .. oh)
-    nm = nm + tonumber(sign .. om)
+  -- Convert an ISO 8601 datetime to a Unix timestamp independently of the
+  -- computer's local time zone. Trading 212 currently returns UTC ("Z"), but
+  -- accepting explicit offsets keeps this helper usable for older responses.
+  local Y, M, D, h, m, s = string.match(
+    dateStr,
+    "^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)"
+  )
+  if not Y then
+    error("Invalid ISO 8601 datetime: " .. tostring(dateStr))
   end
-  return os.time({
-    year = tonumber(Y),
-    month = tonumber(M),
-    day = tonumber(D),
-    hour = nh,
-    min = nm,
-    sec = tonumber(s)
-  })
+
+  Y, M, D = tonumber(Y), tonumber(M), tonumber(D)
+  h, m, s = tonumber(h), tonumber(m), tonumber(s)
+
+  -- Howard Hinnant's days-from-civil algorithm, relative to 1970-01-01.
+  local adjustedYear = Y
+  if M <= 2 then adjustedYear = adjustedYear - 1 end
+  local era = math.floor((adjustedYear >= 0 and adjustedYear or adjustedYear - 399) / 400)
+  local yearOfEra = adjustedYear - era * 400
+  local monthPrime = M + (M > 2 and -3 or 9)
+  local dayOfYear = math.floor((153 * monthPrime + 2) / 5) + D - 1
+  local dayOfEra = yearOfEra * 365 + math.floor(yearOfEra / 4) - math.floor(yearOfEra / 100) + dayOfYear
+  local timestamp = (era * 146097 + dayOfEra - 719468) * 86400 + h * 3600 + m * 60 + s
+
+  local sign, offsetHours, offsetMinutes = string.match(dateStr, "([-+])(%d%d):(%d%d)$")
+  if sign then
+    local offset = tonumber(offsetHours) * 3600 + tonumber(offsetMinutes) * 60
+    if sign == "-" then offset = -offset end
+    timestamp = timestamp - offset
+  end
+
+  return timestamp
 end
 
 -- Memoization
@@ -88,6 +104,10 @@ end
 
 -- API wrapper with exponential backoff
 function ApiRequest(url)
+  if type(url) ~= "string" or string.sub(url, 1, #equity_api_prefix) ~= equity_api_prefix then
+    error("Refusing to send Trading 212 credentials to an unexpected URL")
+  end
+
   local max_attempts = 5
   local initial_delay = 5
   local response
@@ -188,6 +208,116 @@ end
 
 function FetchAccountCash()
   return ApiRequest("https://live.trading212.com/api/v0/equity/account/cash")
+end
+
+function TransactionTypeLabel(transactionType)
+  local labels = {
+    DEPOSIT = "Deposit",
+    WITHDRAW = "Withdrawal",
+    WITHDRAWAL = "Withdrawal",
+    FEE = "Fee",
+    TRANSFER = "Transfer",
+    INTEREST_ON_FREE_CASH = "Interest on free cash"
+  }
+  if labels[transactionType] then
+    return labels[transactionType]
+  end
+
+  local label = string.lower(string.gsub(transactionType or "transaction", "_", " "))
+  return string.gsub(label, "^%l", string.upper)
+end
+
+function HistoryItemToTransaction(item)
+  local timestamp = IsotimeToUnixtime(item["dateTime"])
+  local label = TransactionTypeLabel(item["type"])
+  local reference = item["reference"] and tostring(item["reference"]) or nil
+  local purpose = label
+  if reference and reference ~= "" then
+    purpose = purpose .. "\nReference: " .. reference
+  end
+
+  return {
+    name = "Trading 212",
+    amount = tonumber(item["amount"]),
+    currency = item["currency"],
+    bookingDate = timestamp,
+    valueDate = timestamp,
+    purpose = purpose,
+    bookingText = label,
+    primanotaNumber = reference,
+    booked = true
+  }
+end
+
+function FetchTransactions(since)
+  local url = api_origin .. "/api/v0/equity/history/transactions?limit=50"
+  local transactions = {}
+  local seenPages = {}
+  local seenTransactions = {}
+
+  while url do
+    if seenPages[url] then
+      error("Trading 212 returned a repeating transaction history page")
+    end
+    seenPages[url] = true
+
+    local response = ApiRequest(url)
+    if type(response["items"]) ~= "table" then
+      error("Trading 212 returned an invalid transaction history response")
+    end
+
+    local pageIsNewestFirst = true
+    local previousTimestamp
+    local lastTimestamp
+    for _, item in ipairs(response["items"]) do
+      if item["amount"] ~= nil and item["dateTime"] ~= nil then
+        local transaction = HistoryItemToTransaction(item)
+        if previousTimestamp and transaction["bookingDate"] > previousTimestamp then
+          pageIsNewestFirst = false
+        end
+        previousTimestamp = transaction["bookingDate"]
+        lastTimestamp = transaction["bookingDate"]
+        if not since or transaction["bookingDate"] >= since then
+          local uniqueKey = item["reference"]
+          if uniqueKey == nil or tostring(uniqueKey) == "" then
+            uniqueKey = table.concat({
+              tostring(item["type"]),
+              tostring(item["dateTime"]),
+              tostring(item["amount"]),
+              tostring(item["currency"])
+            }, "|")
+          else
+            uniqueKey = tostring(uniqueKey)
+          end
+          if not seenTransactions[uniqueKey] then
+            seenTransactions[uniqueKey] = true
+            table.insert(transactions, transaction)
+          end
+        end
+      end
+    end
+
+    local nextPagePath = response["nextPagePath"]
+    if since and pageIsNewestFirst and lastTimestamp and lastTimestamp < since then
+      -- The API returns newest entries first. Its `time` query parameter
+      -- cannot be supplied without a cursor, so filtering and stopping at
+      -- the first older page is the only supported incremental strategy.
+      url = nil
+    elseif nextPagePath == nil or nextPagePath == "" or tostring(nextPagePath) == "null" then
+      url = nil
+    else
+      if type(nextPagePath) ~= "string" or
+         not string.match(nextPagePath, "^/api/v0/equity/history/transactions%?") then
+        error("Trading 212 returned an unexpected transaction history page URL")
+      end
+      url = api_origin .. nextPagePath
+    end
+
+    -- The history endpoint is limited to six requests per minute.
+    if url then MM.sleep(10) end
+  end
+
+  return transactions
 end
 
 function FetchPies()
@@ -348,10 +478,12 @@ end
 function RefreshAccount(account, since)
   MM.printStatus("Refreshing account " .. account["accountNumber"] .. "/" .. account["subAccount"])
 
-  -- Free cash - TODO: Add withdrawals / investments
+  -- Free cash and its cash movements (including interest on free cash).
   if account["subAccount"] == "CASH" then
     local account_cash = Cached("account_cash", 10, FetchAccountCash)
-    return { balance = account_cash["free"], transactions = {} }
+    MM.printStatus("Fetching transaction history")
+    local transactions = FetchTransactions(since)
+    return { balance = account_cash["free"], transactions = transactions }
   end
 
   -- Main portfolio
@@ -375,5 +507,3 @@ end
 function EndSession()
   -- Logout - nothing to do.
 end
-
--- SIGNATURE: MCwCFA6B1Ex3TpHZ4578Q4jVPxKRx/Y0AhQauavkAsFM0/iwG4mg0JKtwXuGeQ==
