@@ -20,7 +20,7 @@
 --
 
 WebBanking{
-  version     = 0.43,
+  version     = 0.45,
   url         = "https://trading212.com/",
   services    = { "Trading 212" },
   description = "Trading 212"
@@ -320,6 +320,158 @@ function FetchTransactions(since)
   return transactions
 end
 
+function OrderItemToTransaction(item, account_currency)
+  -- Synthesize a cash-side transaction from a filled order, so that
+  -- purchases and sales are visible on the MoneyMoney cash account.
+  -- Trading 212 does not list buy/sell movements in the transactions
+  -- endpoint, so without this the cash account cannot be reconciled.
+  -- The history/orders endpoint returns one item per fill:
+  --   { "order": { id, side, status, instrument: {ticker, name, isin}, ... },
+  --     "fill":  { id, quantity, price, filledAt, walletImpact: {netValue, ...} } }
+  local order = item["order"]
+  local fill = item["fill"]
+  if type(order) ~= "table" or type(fill) ~= "table" then
+    return nil
+  end
+  if order["status"] ~= "FILLED" or fill["filledAt"] == nil then
+    return nil
+  end
+
+  local quantity = tonumber(fill["quantity"])
+  local price = tonumber(fill["price"])
+  if quantity == nil or price == nil then
+    return nil
+  end
+
+  -- Prefer the wallet impact: it is denominated in the account
+  -- currency and already includes fees and taxes.
+  local total = nil
+  local walletImpact = fill["walletImpact"]
+  if type(walletImpact) == "table" then
+    total = tonumber(walletImpact["netValue"])
+  end
+  if total == nil then
+    total = math.abs(quantity * price)
+  end
+
+  local side = order["side"] or (quantity < 0 and "SELL" or "BUY")
+  local action
+  local amount
+  if side == "SELL" then
+    action = "Sale"
+    amount = total
+  else
+    action = "Purchase"
+    amount = -total
+  end
+
+  local instrument = order["instrument"] or {}
+  local instrumentName = instrument["name"] or order["ticker"]
+  local isin = instrument["isin"] or order["ticker"]
+  local timestamp = IsotimeToUnixtime(fill["filledAt"])
+
+  local reference = "T212ORD-" ..
+    tostring(order["id"] or "") .. "-" .. tostring(fill["id"] or "")
+  local purpose = table.concat({
+    action .. ": " .. instrumentName,
+    "ISIN: " .. isin,
+    "Quantity: " .. tostring(fill["quantity"]),
+    "Price: " .. tostring(fill["price"]),
+    "Order: " .. reference
+  }, "\n")
+
+  return {
+    name = "Trading 212",
+    amount = amount,
+    currency = account_currency,
+    bookingDate = timestamp,
+    valueDate = timestamp,
+    purpose = purpose,
+    bookingText = action,
+    primanotaNumber = reference,
+    booked = true
+  }
+end
+
+function FetchOrders(since, account_currency)
+  local url = api_origin .. "/api/v0/equity/history/orders?limit=50"
+  local transactions = {}
+  local seenPages = {}
+  local seenOrders = {}
+
+  while url do
+    if seenPages[url] then
+      error("Trading 212 returned a repeating order history page")
+    end
+    seenPages[url] = true
+
+    local response = ApiRequest(url)
+    if type(response["items"]) ~= "table" then
+      error("Trading 212 returned an invalid order history response")
+    end
+
+    local pageIsNewestFirst = true
+    local previousTimestamp
+    local lastTimestamp
+    for _, item in ipairs(response["items"]) do
+      if type(item) ~= "table" then
+        -- skip
+      elseif type(item["fill"]) ~= "table" or item["fill"]["filledAt"] == nil then
+        -- Orders without a fill (e.g. cancelled) carry no cash movement.
+      else
+        local timestamp = IsotimeToUnixtime(item["fill"]["filledAt"])
+        if previousTimestamp and timestamp > previousTimestamp then
+          pageIsNewestFirst = false
+        end
+        previousTimestamp = timestamp
+        lastTimestamp = timestamp
+        if not since or timestamp >= since then
+          local order = item["order"] or {}
+          local fill = item["fill"]
+          local uniqueKey = "T212ORD-" .. tostring(
+            order["id"] or ""
+          ) .. "-" .. tostring(
+            fill["id"] or
+            table.concat({
+              tostring(order["ticker"]),
+              tostring(fill["filledAt"]),
+              tostring(fill["quantity"]),
+              tostring(fill["price"])
+            }, "|")
+          )
+          if not seenOrders[uniqueKey] then
+            seenOrders[uniqueKey] = true
+            local transaction = OrderItemToTransaction(item, account_currency)
+            if transaction then
+              table.insert(transactions, transaction)
+            end
+          end
+        end
+      end
+    end
+
+    local nextPagePath = response["nextPagePath"]
+    if since and pageIsNewestFirst and lastTimestamp and lastTimestamp < since then
+      -- The API returns newest entries first; same incremental strategy
+      -- as the transaction history.
+      url = nil
+    elseif nextPagePath == nil or nextPagePath == "" or tostring(nextPagePath) == "null" then
+      url = nil
+    else
+      if type(nextPagePath) ~= "string" or
+         not string.match(nextPagePath, "^/api/v0/equity/history/orders%?") then
+        error("Trading 212 returned an unexpected order history page URL")
+      end
+      url = api_origin .. nextPagePath
+    end
+
+    -- The history endpoints are heavily rate limited; stay conservative.
+    if url then MM.sleep(10) end
+  end
+
+  return transactions
+end
+
 function FetchPies()
   -- [
   --   {
@@ -479,10 +631,18 @@ function RefreshAccount(account, since)
   MM.printStatus("Refreshing account " .. account["accountNumber"] .. "/" .. account["subAccount"])
 
   -- Free cash and its cash movements (including interest on free cash).
+  -- Orders are imported as synthetic cash movements so the account
+  -- reconciles: deposits in, purchases out, sales and interest in.
   if account["subAccount"] == "CASH" then
     local account_cash = Cached("account_cash", 10, FetchAccountCash)
     MM.printStatus("Fetching transaction history")
     local transactions = FetchTransactions(since)
+    MM.printStatus("Fetching order history")
+    local account_info = Cached("account_info", 86400, FetchAccountInfo)
+    local order_transactions = FetchOrders(since, account_info["currencyCode"])
+    for _, transaction in ipairs(order_transactions) do
+      table.insert(transactions, transaction)
+    end
     return { balance = account_cash["free"], transactions = transactions }
   end
 

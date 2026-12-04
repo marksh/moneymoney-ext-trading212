@@ -42,6 +42,7 @@ Get a Trading 212 API key: https://helpcentre.trading212.com/hc/en-us/articles/1
 - `portfolio` - for your open positions and holdings
 - `metadata` - for instrument details (ISINs, tickers, names)
 - `history:transactions` - for deposits, withdrawals, fees, transfers, and interest on free cash
+- `history:orders` - for executed buy and sell orders (imported as synthetic cash movements so the cash account reconciles)
 - `pies:read` - for pie portfolios (if you use pies)
 
 You will receive both an **API Key** and an **API Secret**.
@@ -104,6 +105,7 @@ Erstellen Sie einen Trading 212 API-Key: https://helpcentre.trading212.com/hc/en
 - `portfolio` - für Ihre offenen Positionen und Bestände
 - `metadata` - für Instrumentendetails (ISINs, Ticker, Namen)
 - `history:transactions` - für Einzahlungen, Auszahlungen, Gebühren, Umbuchungen und Guthabenzinsen
+- `history:orders` - für ausgeführten Käufe und Verkäufe (Import als synthetische Barbewegungen, damit das Cash-Konto aufgeht)
 - `pies:read` - für Pie-Portfolios (falls Sie Pies verwenden)
 
 Sie erhalten sowohl einen **API Key** als auch ein **API Secret**.
