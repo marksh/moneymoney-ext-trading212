@@ -20,7 +20,7 @@
 --
 
 WebBanking{
-  version     = 0.45,
+  version     = 0.46,
   url         = "https://trading212.com/",
   services    = { "Trading 212" },
   description = "Trading 212"
@@ -30,6 +30,44 @@ local connection = Connection()
 local auth_header
 local api_origin = "https://live.trading212.com"
 local equity_api_prefix = api_origin .. "/api/v0/equity/"
+
+-- Rate limit state, refreshed from the x-ratelimit response headers.
+-- MoneyMoney exposes response headers as the fifth return value of
+-- connection:request(). If they are ever unavailable, throttling
+-- falls back to the conservative fixed delay in the history fetchers.
+local rate_limit = { remaining = nil, reset = nil }
+
+function UpdateRateLimit(headers)
+  if type(headers) ~= "table" then
+    return
+  end
+
+  for key, value in pairs(headers) do
+    local normalizedKey = string.lower(tostring(key))
+    if normalizedKey == "x-ratelimit-remaining" then
+      rate_limit.remaining = tonumber(value)
+    elseif normalizedKey == "x-ratelimit-reset" then
+      rate_limit.reset = tonumber(value)
+    end
+  end
+end
+
+function ThrottleForRateLimit()
+  -- Sleep until the window resets when the budget is exhausted or
+  -- nearly so. T212 reports `x-ratelimit-reset` as a Unix timestamp;
+  -- if the value looks like a past point in time, the request-level
+  -- backoff in ApiRequest() remains the safety net.
+  if rate_limit.remaining ~= nil and rate_limit.remaining <= 1 and
+     rate_limit.reset ~= nil then
+    local wait = rate_limit.reset - os.time()
+    if wait > 0 then
+      print("Rate limit nearly exhausted - sleeping for " .. wait .. " seconds")
+      MM.sleep(wait + 1)
+    end
+    rate_limit.remaining = nil
+    rate_limit.reset = nil
+  end
+end
 
 -- Helpers
 
@@ -135,6 +173,7 @@ function ApiRequest(url)
     elseif response["code"] == "BusinessException" and response["context"] and response["context"]["type"] == "TooManyRequests" then
       -- do nothing, restart loop
     else
+      UpdateRateLimit(headers)
       return response
     end
   end
@@ -261,6 +300,7 @@ function FetchTransactions(since)
     end
     seenPages[url] = true
 
+    ThrottleForRateLimit()
     local response = ApiRequest(url)
     if type(response["items"]) ~= "table" then
       error("Trading 212 returned an invalid transaction history response")
@@ -313,8 +353,8 @@ function FetchTransactions(since)
       url = api_origin .. nextPagePath
     end
 
-    -- The history endpoint is limited to six requests per minute.
-    if url then MM.sleep(10) end
+    -- Fallback for when MoneyMoney does not expose rate limit headers.
+    if url and rate_limit.remaining == nil then MM.sleep(10) end
   end
 
   return transactions
@@ -405,6 +445,7 @@ function FetchOrders(since, account_currency)
     end
     seenPages[url] = true
 
+    ThrottleForRateLimit()
     local response = ApiRequest(url)
     if type(response["items"]) ~= "table" then
       error("Trading 212 returned an invalid order history response")
@@ -465,8 +506,8 @@ function FetchOrders(since, account_currency)
       url = api_origin .. nextPagePath
     end
 
-    -- The history endpoints are heavily rate limited; stay conservative.
-    if url then MM.sleep(10) end
+    -- Fallback for when MoneyMoney does not expose rate limit headers.
+    if url and rate_limit.remaining == nil then MM.sleep(10) end
   end
 
   return transactions
