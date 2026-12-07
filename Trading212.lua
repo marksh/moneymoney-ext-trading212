@@ -20,7 +20,7 @@
 --
 
 WebBanking{
-  version     = 0.46,
+  version     = 0.47,
   url         = "https://trading212.com/",
   services    = { "Trading 212" },
   description = "Trading 212"
@@ -582,6 +582,15 @@ function PieToPortfolio(pie_info)
   local securities = {}
   for k, v in pairs(pie_info["instruments"]) do
     local instr = instruments[v["ticker"]]
+    -- Average purchase price per share: invested value (API-provided) divided
+    -- by owned quantity. The pies endpoint has no averagePrice field (unlike
+    -- /equity/portfolio), so MoneyMoney cannot show performance without this.
+    local purchasePrice = nil
+    local ownedQty = tonumber(v["ownedQuantity"])
+    local investedValue = tonumber(v["result"]["priceAvgInvestedValue"])
+    if investedValue ~= nil and ownedQty ~= nil and ownedQty > 0 then
+      purchasePrice = investedValue / ownedQty
+    end
     table.insert(
       securities,
       {
@@ -589,6 +598,7 @@ function PieToPortfolio(pie_info)
         isin = instr["isin"],
         quantity = v["ownedQuantity"],
         amount = v["result"]["priceAvgValue"],
+        purchasePrice = purchasePrice,
         originalAmount = v["result"]["priceAvgInvestedValue"],
         currencyOfOriginalAmount = instr["currencyCode"],
       }
